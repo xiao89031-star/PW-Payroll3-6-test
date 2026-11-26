@@ -139,11 +139,14 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
+const APP_BASE_PATH = '/PW-Payroll3-6-test';
+
 const ALLOWED_STATIC_CORS_ORIGINS = new Set<string>([
   'https://pwpayroll.web.app',
   'https://pwpayroll.firebaseapp.com',
   'https://gen-lang-client-0948879103.web.app',
   'https://gen-lang-client-0948879103.firebaseapp.com',
+  'https://xiao89031-star.github.io',
 ]);
 
 app.use((req, res, next) => {
@@ -4579,10 +4582,28 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      const qIdx = req.url.indexOf('?');
+      const qs = qIdx >= 0 ? req.url.slice(qIdx) : '';
+      if (req.path === '/' || req.path === APP_BASE_PATH) {
+        res.redirect(302, `${APP_BASE_PATH}/${qs}`);
+        return;
+      }
+      if (req.path === '/login' || req.path === '/pwpayroll') {
+        res.redirect(302, `${APP_BASE_PATH}${req.path}${qs}`);
+        return;
+      }
+      next();
+    });
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
+      app.use(APP_BASE_PATH, express.static(distPath));
       app.use(express.static(distPath));
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distPath, 'index.html'));

@@ -67,12 +67,30 @@ function hostnameContainsLoginSlug(hostname: string): boolean {
 }
 
 /**
- * Returns true if the URL pathname is a recognized CMS admin login route
- * (`/pwpayroll` or legacy `/login`).
+ * Normalizes a Vite BASE_URL (e.g. `/PW-Payroll3-6-test/` or `/`) so it always
+ * starts and ends with a single forward slash.
  */
-export function isAdminLoginPath(pathname?: string | null): boolean {
+export function getNormalizedBasePath(baseUrl?: string | null): string {
+  const trimmed = (baseUrl || '/').trim();
+  if (!trimmed || trimmed === '/') return '/';
+  const withoutSlashes = trimmed.replace(/^\/+|\/+$/g, '');
+  return withoutSlashes ? `/${withoutSlashes}/` : '/';
+}
+
+/**
+ * Returns true if the URL pathname is a recognized CMS admin login route
+ * (`/pwpayroll` or legacy `/login`), including when hosted under a repository
+ * base path such as `/PW-Payroll3-6-test/pwpayroll`.
+ */
+export function isAdminLoginPath(pathname?: string | null, basePath?: string | null): boolean {
   if (!pathname) return false;
-  const normalized = pathname.trim().replace(/\/+$/, '').toLowerCase();
+  let normalized = pathname.trim().replace(/\/+$/, '').toLowerCase();
+  if (basePath) {
+    const cleanBase = getNormalizedBasePath(basePath).replace(/\/+$/, '').toLowerCase();
+    if (cleanBase && normalized.startsWith(`${cleanBase}/`)) {
+      normalized = normalized.slice(cleanBase.length);
+    }
+  }
   return normalized === `/${DEFAULT_LOGIN_SLUG}` || normalized === '/login';
 }
 

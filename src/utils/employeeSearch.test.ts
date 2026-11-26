@@ -16,6 +16,7 @@ import {
   buildAdminLoginUrl,
   deriveSharedAiStudioUrl,
   validatePublicCmsUrlInput,
+  getNormalizedBasePath,
   isAdminLoginPath,
   classifyCmsUrlProbeResult,
 } from './cmsUrl';
@@ -189,14 +190,29 @@ test('buildAdminLoginUrl, isAdminLoginPath, deriveSharedAiStudioUrl, and validat
   assert.strictEqual(buildAdminLoginUrl('https://tinyurl.com/pwpayroll'), 'https://tinyurl.com/pwpayroll');
   assert.strictEqual(buildAdminLoginUrl('https://bit.ly/pwpayroll/'), 'https://bit.ly/pwpayroll');
 
-  // Recognized login paths (/pwpayroll and backward-compatible /login)
+  // Recognized login paths (/pwpayroll and backward-compatible /login) including GitHub Pages base paths
+  assert.strictEqual(getNormalizedBasePath('/PW-Payroll3-6-test/'), '/PW-Payroll3-6-test/');
+  assert.strictEqual(getNormalizedBasePath('PW-Payroll3-6-test'), '/PW-Payroll3-6-test/');
+  assert.strictEqual(getNormalizedBasePath('/'), '/');
   assert.strictEqual(isAdminLoginPath('/pwpayroll'), true);
   assert.strictEqual(isAdminLoginPath('/pwpayroll/'), true);
   assert.strictEqual(isAdminLoginPath('/PWPAYROLL'), true);
   assert.strictEqual(isAdminLoginPath('/login'), true);
   assert.strictEqual(isAdminLoginPath('/login/'), true);
+  assert.strictEqual(isAdminLoginPath('/PW-Payroll3-6-test/pwpayroll', '/PW-Payroll3-6-test/'), true);
+  assert.strictEqual(isAdminLoginPath('/PW-Payroll3-6-test/login/', '/PW-Payroll3-6-test/'), true);
+  assert.strictEqual(isAdminLoginPath('/PW-Payroll3-6-test/', '/PW-Payroll3-6-test/'), false);
   assert.strictEqual(isAdminLoginPath('/'), false);
   assert.strictEqual(isAdminLoginPath('/employees'), false);
+
+  // GitHub Pages public URL preserves the repository subpath
+  const fromGitHubPages = resolveCmsAccessUrl({
+    publicCmsUrlEnv: 'https://xiao89031-star.github.io/PW-Payroll3-6-test/',
+    requestProtocol: 'https',
+    requestHost: 'xiao89031-star.github.io',
+  });
+  assert.strictEqual(fromGitHubPages.available, true);
+  assert.strictEqual(fromGitHubPages.url, 'https://xiao89031-star.github.io/PW-Payroll3-6-test');
 
   // resolveCmsAccessUrl preserves saved custom short links
   const fromShortLink = resolveCmsAccessUrl({
