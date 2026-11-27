@@ -20,7 +20,14 @@ import {
   isAdminLoginPath,
   classifyCmsUrlProbeResult,
 } from './cmsUrl';
-import { getApiUrl } from './apiClient';
+import {
+  getApiUrl,
+  resolveApiUrl,
+  getApiConfigurationError,
+  isStaticFrontendOnlyHost,
+  MISSING_API_BASE_URL_ERROR,
+  INVALID_API_BASE_URL_ERROR,
+} from './apiClient';
 import { Employee, PayrollRecord } from '../types';
 import { processPayrollRecordCreate, PayrollRecordCreateDeps } from '../../server';
 
@@ -169,6 +176,34 @@ test('resolveCmsAccessUrl rejects AI Studio dev/auth-bridge URLs and returns ind
   assert.strictEqual(isPrivateAiStudioDevOrAuthBridgeHost('ais-dev-duk336bzdqebhx4lxtv5wq-159522277263.asia-northeast1.run.app'), true);
   assert.strictEqual(isPrivateAiStudioDevOrAuthBridgeHost('gen-lang-client-0948879103.web.app'), false);
   assert.strictEqual(getApiUrl('/api/system/access-url'), '/api/system/access-url');
+  assert.strictEqual(isStaticFrontendOnlyHost('xiao89031-star.github.io'), true);
+  assert.strictEqual(isStaticFrontendOnlyHost('localhost'), false);
+  assert.strictEqual(
+    resolveApiUrl('/api/telegram/status', {
+      apiBaseUrl: 'https://pw-payroll-backend.onrender.com/',
+      hostname: 'xiao89031-star.github.io',
+    }),
+    'https://pw-payroll-backend.onrender.com/api/telegram/status'
+  );
+  assert.strictEqual(
+    getApiConfigurationError({ apiBaseUrl: '', hostname: 'xiao89031-star.github.io' }),
+    MISSING_API_BASE_URL_ERROR
+  );
+  assert.throws(
+    () => resolveApiUrl('/api/telegram/send-salary', { apiBaseUrl: '', hostname: 'xiao89031-star.github.io' }),
+    /VITE_API_BASE_URL/
+  );
+  assert.strictEqual(
+    getApiConfigurationError({
+      apiBaseUrl: 'https://xiao89031-star.github.io/PW-Payroll3-6-test',
+      hostname: 'xiao89031-star.github.io',
+    }),
+    INVALID_API_BASE_URL_ERROR
+  );
+  assert.strictEqual(
+    resolveApiUrl('/api/telegram/status', { apiBaseUrl: '', hostname: 'localhost' }),
+    '/api/telegram/status'
+  );
 });
 
 test('buildAdminLoginUrl, isAdminLoginPath, deriveSharedAiStudioUrl, and validatePublicCmsUrlInput behave accurately', () => {

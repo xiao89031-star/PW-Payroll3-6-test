@@ -172,6 +172,14 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '10mb' }));
 
+app.get('/health', (_req: Request, res: Response) => {
+  res.status(200).json({
+    ok: true,
+    status: 'healthy',
+    service: 'primeway-payroll-backend',
+  });
+});
+
 /**
  * Authenticates HR Admin requests strictly using verified Firebase ID tokens
  * and Firestore /admins role verification. Never trusts client-supplied email fields.
@@ -1131,27 +1139,8 @@ export async function checkTelegramWebhookStatus(
     const data = await res.json();
     lastCheckedWebhookTime = now;
     if (data.ok && data.result?.url && typeof data.result.url === 'string' && data.result.url.trim().length > 0) {
-      const registeredUrl = data.result.url.trim();
-      const lastErrMsg = String(data.result.last_error_message || '');
-      const hasWebhookDeliveryError = /302|401|403|Wrong response from the webhook|Connection refused|Failed to resolve/i.test(lastErrMsg);
-
-      if (hasWebhookDeliveryError) {
-        const probe = await probeWebhookReachability(registeredUrl);
-        if (!probe.reachable) {
-          console.warn(
-            `[Telegram] Detected unreachable webhook (${registeredUrl}: ${lastErrMsg}). Switching to polling mode.`
-          );
-          await fetch(`https://api.telegram.org/bot${botToken}/deleteWebhook`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ drop_pending_updates: false }),
-            signal: AbortSignal.timeout(8000),
-          }).catch(() => {});
-          cachedWebhookActive = false;
-          return { active: false, networkError: false };
-        }
-      }
-
+      // Read-only check: never automatically delete or alter an existing Telegram webhook.
+      // When any webhook URL is registered on Telegram, keep webhook mode active and skip polling.
       cachedWebhookActive = true;
       return { active: true, networkError: false };
     }
@@ -4613,17 +4602,8 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 HR Salary CMS Server running on http://localhost:${PORT}`);
-    // Verify reachability of webhook URL; auto-selects webhook or polling so only ONE mode is active
-    resolveBotToken()
-      .then((token) => {
-        if (token && process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
-          return syncTelegramWebhook(token);
-        }
-        return null;
-      })
-      .catch((err) => {
-        console.warn('[Telegram] Startup webhook sync warning:', sanitizeTelegramLog(err));
-      });
+    // Automatic setWebhook/deleteWebhook on startup is disabled so existing Telegram webhooks
+    // are preserved across deploys. Webhook configuration remains an explicit Admin action.
   });
 }
 
