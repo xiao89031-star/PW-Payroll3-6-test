@@ -259,8 +259,10 @@ const summaryMessagesWithRemovedButtons = new Set<string>();
 const inFlightDetailSummaryMessages = new Set<string>();
 const inFlightStartChats = new Set<string>();
 const processedStartMessageKeys = new Set<string>();
+const lastDeliveredStartByChat = new Map<string, { msgDate: number; msgId?: number }>();
 const MAX_TRACKED_REMOVED_SUMMARY_KEYS = 5000;
 const MAX_TRACKED_START_MESSAGE_KEYS = 5000;
+const START_BURST_WINDOW_SECONDS = 2;
 
 function markSummaryKeyboardRemoved(chatId: string, messageId: number): void {
   const key = `${chatId}:${messageId}`;
@@ -273,13 +275,24 @@ function markSummaryKeyboardRemoved(chatId: string, messageId: number): void {
   }
 }
 
-function markStartMessageProcessed(chatId: string, messageId: number): void {
-  const key = `${chatId}:${messageId}`;
-  processedStartMessageKeys.add(key);
-  if (processedStartMessageKeys.size > MAX_TRACKED_START_MESSAGE_KEYS) {
-    const oldest = processedStartMessageKeys.values().next().value;
-    if (oldest) {
-      processedStartMessageKeys.delete(oldest);
+function markStartMessageProcessed(chatId: string, messageId?: number, msgDate?: number): void {
+  if (messageId !== undefined) {
+    const key = `${chatId}:${messageId}`;
+    processedStartMessageKeys.add(key);
+    if (processedStartMessageKeys.size > MAX_TRACKED_START_MESSAGE_KEYS) {
+      const oldest = processedStartMessageKeys.values().next().value;
+      if (oldest) {
+        processedStartMessageKeys.delete(oldest);
+      }
+    }
+  }
+  if (msgDate !== undefined) {
+    lastDeliveredStartByChat.set(chatId, { msgDate, msgId: messageId });
+    if (lastDeliveredStartByChat.size > MAX_TRACKED_START_MESSAGE_KEYS) {
+      const oldest = lastDeliveredStartByChat.keys().next().value;
+      if (oldest) {
+        lastDeliveredStartByChat.delete(oldest);
+      }
     }
   }
 }
@@ -1029,17 +1042,31 @@ async function handleTelegramUpdateInternal(
         typeof msg.message_id === 'number' && isValidTelegramMessageId(msg.message_id)
           ? msg.message_id
           : undefined;
+      const startMsgDate =
+        typeof msg.date === 'number' && Number.isFinite(msg.date) && msg.date > 0
+          ? Math.floor(msg.date)
+          : undefined;
       const startMsgKey = startMsgId ? `${chatId}:${startMsgId}` : '';
 
-      // Guard against concurrent double-/start bursts for the same chat or replayed message_id
-      if (inFlightStartChats.has(chatId) || (startMsgKey && processedStartMessageKeys.has(startMsgKey))) {
+      const lastDelivered = lastDeliveredStartByChat.get(chatId);
+      const isBackToBackStartBurst =
+        startMsgDate !== undefined &&
+        lastDelivered !== undefined &&
+        Math.abs(startMsgDate - lastDelivered.msgDate) <= START_BURST_WINDOW_SECONDS;
+
+      // Guard against concurrent double-/start bursts, replayed message_id, or back-to-back mobile double-send within 2s
+      if (
+        inFlightStartChats.has(chatId) ||
+        (startMsgKey && processedStartMessageKeys.has(startMsgKey)) ||
+        isBackToBackStartBurst
+      ) {
         await claimUpdateAtomicallyBeforeSend(
           updateId,
-          { chatId, command: '/start_dup', messageId: startMsgId },
+          { chatId, command: isBackToBackStartBurst ? '/start_burst_dup' : '/start_dup', messageId: startMsgId },
           claimUpdate
         );
         console.log(
-          `[Telegram] Duplicate /start suppressed (chat=${maskTelegramChatId(chatId)}, update_id=${updateId}, msg_id=${startMsgId ?? 'none'})`
+          `[Telegram] Duplicate /start suppressed (chat=${maskTelegramChatId(chatId)}, update_id=${updateId}, msg_id=${startMsgId ?? 'none'}, burst=${isBackToBackStartBurst})`
         );
         return false;
       }
@@ -1070,9 +1097,7 @@ async function handleTelegramUpdateInternal(
 
         const sendRes = await sendMsg(botToken, chatId, welcomeHtml, welcomeKeyboard, 'HTML');
         if (sendRes.ok) {
-          if (startMsgId) {
-            markStartMessageProcessed(chatId, startMsgId);
-          }
+          markStartMessageProcessed(chatId, startMsgId, startMsgDate);
           console.log(
             `[Telegram] Delivered /start welcome message (chat=${maskTelegramChatId(chatId)}, update_id=${updateId}, msg_id=${sendRes.result?.message_id})`
           );
@@ -1303,6 +1328,116 @@ export async function deleteTelegramMessage(
 }
 
 // ---------------------- API ROUTES ----------------------
+
+export const CANONICAL_TELEGRAM_BOT_COMMANDS = [
+  { command: 'start', description: 'Start / Get your Payroll Telegram ID' },
+] as const;
+
+const REDUNDANT_COMMAND_CLEANUP_TARGETS: Array<{
+  scope: { type: 'default' | 'all_private_chats' | 'all_group_chats' | 'all_chat_administrators' };
+  language_code?: string;
+}> = [
+  { scope: { type: 'all_private_chats' } },
+  { scope: { type: 'all_group_chats' } },
+  { scope: { type: 'all_chat_administrators' } },
+  { scope: { type: 'default' }, language_code: 'en' },
+  { scope: { type: 'default' }, language_code: 'km' },
+  { scope: { type: 'default' }, language_code: 'zh' },
+  { scope: { type: 'all_private_chats' }, language_code: 'en' },
+  { scope: { type: 'all_private_chats' }, language_code: 'km' },
+  { scope: { type: 'all_private_chats' }, language_code: 'zh' },
+];
+
+export interface TelegramCommandSyncDeps {
+  callTelegramApi?: (method: string, payload?: Record<string, unknown>) => Promise<any>;
+}
+
+/**
+ * Ensures the Telegram Bot command menu has strictly ONE `/start` command in the canonical
+ * `default` scope, clears any redundant scopes/language overrides, and sets the global menu
+ * button cleanly to `{ type: 'default' }`. Never modifies Bot Token or Webhook configuration.
+ */
+export async function syncTelegramBotCommands(
+  botToken: string,
+  deps?: TelegramCommandSyncDeps
+): Promise<{
+  ok: boolean;
+  commands: Array<{ command: string; description: string }>;
+  menuButtonType?: string;
+  error?: string;
+}> {
+  const cleanToken = String(botToken || '').trim();
+  if (!cleanToken) {
+    return { ok: false, commands: [], error: 'Bot token is not configured' };
+  }
+
+  const callApi =
+    deps?.callTelegramApi ??
+    (async (method: string, payload?: Record<string, unknown>) => {
+      const res = await fetch(`https://api.telegram.org/bot${cleanToken}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+        signal: AbortSignal.timeout(8000),
+      });
+      return await res.json();
+    });
+
+  try {
+    // 1. Clear any redundant scoped/localized command registrations that could confuse mobile clients
+    for (const target of REDUNDANT_COMMAND_CLEANUP_TARGETS) {
+      const delPayload: Record<string, unknown> = { scope: target.scope };
+      if (target.language_code) {
+        delPayload.language_code = target.language_code;
+      }
+      await callApi('deleteMyCommands', delPayload).catch(() => null);
+    }
+
+    // 2. Register strictly ONE canonical `/start` command in the default scope (no language override)
+    const setRes = await callApi('setMyCommands', {
+      commands: [...CANONICAL_TELEGRAM_BOT_COMMANDS],
+      scope: { type: 'default' },
+    });
+    if (!setRes?.ok) {
+      return {
+        ok: false,
+        commands: [],
+        error: sanitizeTelegramLog(setRes?.description || 'setMyCommands failed'),
+      };
+    }
+
+    // 3. Reset global chat menu button to native default so Telegram displays the single command cleanly
+    await callApi('setChatMenuButton', { menu_button: { type: 'default' } }).catch(() => null);
+
+    // 4. Verify live command list has strictly one `/start` entry
+    const [verifyCmds, verifyMenu] = await Promise.all([
+      callApi('getMyCommands', { scope: { type: 'default' } }),
+      callApi('getChatMenuButton', {}),
+    ]);
+    const commands: Array<{ command: string; description: string }> = Array.isArray(verifyCmds?.result)
+      ? verifyCmds.result
+      : [];
+    const menuButtonType = verifyMenu?.ok ? String(verifyMenu?.result?.type || '') : undefined;
+
+    const isExactSingleStart =
+      commands.length === 1 && commands[0]?.command === 'start';
+
+    return {
+      ok: Boolean(verifyCmds?.ok && isExactSingleStart),
+      commands,
+      menuButtonType,
+      error: isExactSingleStart ? undefined : 'Unexpected command list returned after setMyCommands',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      commands: [],
+      error: sanitizeTelegramLog(err) || 'Failed to sync Telegram bot commands',
+    };
+  }
+}
+
+let hasSyncedBotCommandsOnStartup = false;
 
 /**
  * Probes whether a webhook URL is publicly reachable by Telegram without auth redirects (e.g. 302 Found).
@@ -4850,6 +4985,23 @@ async function startServer() {
     console.log(`🚀 HR Salary CMS Server running on http://localhost:${PORT}`);
     // Automatic setWebhook/deleteWebhook on startup is disabled so existing Telegram webhooks
     // are preserved across deploys. Webhook configuration remains an explicit Admin action.
+    // Sync canonical single `/start` command once on startup (never alters webhook or token).
+    if (!hasSyncedBotCommandsOnStartup) {
+      hasSyncedBotCommandsOnStartup = true;
+      resolveBotToken()
+        .then(async (token) => {
+          if (!token) return;
+          const syncRes = await syncTelegramBotCommands(token);
+          if (syncRes.ok) {
+            console.log(
+              `[Telegram] Verified single canonical bot command (/start) in default scope (menu=${syncRes.menuButtonType || 'default'})`
+            );
+          } else if (syncRes.error) {
+            console.warn(`[Telegram] Bot command sync skipped/warn: ${syncRes.error}`);
+          }
+        })
+        .catch(() => {});
+    }
   });
 }
 

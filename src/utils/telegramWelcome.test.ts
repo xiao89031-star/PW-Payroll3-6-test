@@ -23,6 +23,8 @@ import {
   isTransientNetworkError,
   computePollerBackoffMs,
   runTelegramPollerTick,
+  syncTelegramBotCommands,
+  CANONICAL_TELEGRAM_BOT_COMMANDS,
 } from '../../server';
 import { Employee, HrContactSettings, PayrollRecord } from '../types';
 
@@ -2083,7 +2085,112 @@ test('Telegram /start Idempotency: Desktop/Mobile single send, atomic pre-send c
   assert.strictEqual(resRestart, true, 'Restarting bot after deleting chat history must succeed cleanly');
   assert.strictEqual(sentWelcomes.length, 3, 'Restart after delete must send exactly 1 fresh welcome message');
   assert.strictEqual(sentWelcomes[2].chatId, '888111333');
+
+  // 7. Single message containing two /start commands ("/start /start" or "/start\n/start") -> strictly 1 welcome message
+  const doubleTextStart = {
+    update_id: 950000007,
+    message: {
+      message_id: 6201,
+      date: 1764301000,
+      chat: { id: 888111444, type: 'private' },
+      text: '/start /start',
+    },
+  };
+  const resDoubleText = await processTelegramUpdate(doubleTextStart, 'dummy-token', makeDeps());
+  assert.strictEqual(resDoubleText, true);
+  assert.strictEqual(sentWelcomes.length, 4, 'Combined "/start /start" message must trigger strictly ONE welcome message');
+
+  // 8. Two separate /start messages sent together on mobile within 2 seconds (sequential after first completes) -> strictly 1 welcome
+  const mobileFirstMsg = {
+    update_id: 950000008,
+    message: {
+      message_id: 6301,
+      date: 1764302000,
+      chat: { id: 888111555, type: 'private' },
+      text: '/start',
+    },
+  };
+  const mobileSecondMsgSameSecond = {
+    update_id: 950000009,
+    message: {
+      message_id: 6302,
+      date: 1764302001, // 1 second later (same single mobile Send action)
+      chat: { id: 888111555, type: 'private' },
+      text: '/start',
+    },
+  };
+  const resMob1 = await processTelegramUpdate(mobileFirstMsg, 'dummy-token', makeDeps());
+  const resMob2 = await processTelegramUpdate(mobileSecondMsgSameSecond, 'dummy-token', makeDeps());
+  assert.strictEqual(resMob1, true);
+  assert.strictEqual(resMob2, false, 'Back-to-back mobile /start within 2 seconds must be suppressed');
+  assert.strictEqual(sentWelcomes.length, 5, 'Back-to-back mobile double /start must send strictly ONE welcome message');
+  assert.strictEqual(claimed.has('950000009'), true, 'Suppressed burst update_id must be claimed so it never replays');
+
+  // 9. Restarting after deleting chat history (>= 3s later) -> sends 1 fresh welcome message cleanly
+  const mobileRestartLater = {
+    update_id: 950000010,
+    message: {
+      message_id: 6303,
+      date: 1764302010, // 10 seconds later
+      chat: { id: 888111555, type: 'private' },
+      text: '/start',
+    },
+  };
+  const resMobLater = await processTelegramUpdate(mobileRestartLater, 'dummy-token', makeDeps());
+  assert.strictEqual(resMobLater, true, 'Manual /start after deleting chat history must succeed cleanly');
+  assert.strictEqual(sentWelcomes.length, 6);
 });
+
+test('syncTelegramBotCommands: cleans redundant scopes/languages and registers strictly ONE /start command in default scope', async () => {
+  const apiCalls: Array<{ method: string; payload?: Record<string, unknown> }> = [];
+
+  const result = await syncTelegramBotCommands('dummy-token', {
+    callTelegramApi: async (method, payload) => {
+      apiCalls.push({ method, payload });
+      if (method === 'getMyCommands') {
+        return { ok: true, result: [...CANONICAL_TELEGRAM_BOT_COMMANDS] };
+      }
+      if (method === 'getChatMenuButton') {
+        return { ok: true, result: { type: 'default' } };
+      }
+      return { ok: true, result: true };
+    },
+  });
+
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.commands.length, 1);
+  assert.strictEqual(result.commands[0].command, 'start');
+  assert.strictEqual(result.menuButtonType, 'default');
+
+  const setCalls = apiCalls.filter((c) => c.method === 'setMyCommands');
+  assert.strictEqual(setCalls.length, 1, 'setMyCommands must be called strictly ONCE');
+  assert.deepStrictEqual(setCalls[0].payload, {
+    commands: [{ command: 'start', description: 'Start / Get your Payroll Telegram ID' }],
+    scope: { type: 'default' },
+  });
+
+  const deleteCalls = apiCalls.filter((c) => c.method === 'deleteMyCommands');
+  assert.ok(
+    deleteCalls.some((c) => (c.payload?.scope as any)?.type === 'all_private_chats' && !c.payload?.language_code),
+    'Must clean redundant all_private_chats scope'
+  );
+  assert.ok(
+    deleteCalls.some((c) => (c.payload?.scope as any)?.type === 'default' && c.payload?.language_code === 'en'),
+    'Must clean redundant localized command overrides'
+  );
+
+  const menuCalls = apiCalls.filter((c) => c.method === 'setChatMenuButton');
+  assert.strictEqual(menuCalls.length, 1);
+  assert.deepStrictEqual(menuCalls[0].payload, { menu_button: { type: 'default' } });
+
+  // Never calls setWebhook or deleteWebhook
+  assert.strictEqual(
+    apiCalls.some((c) => /webhook/i.test(c.method)),
+    false,
+    'Command sync must never touch Telegram webhook configuration'
+  );
+});
+
 
 
 
