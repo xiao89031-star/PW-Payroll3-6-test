@@ -1638,7 +1638,7 @@ test('Details callback removes all three original summary buttons strictly after
   );
   assert.strictEqual(failRes, false);
   assert.strictEqual(editedMarkups.length, 0, 'Must keep original three buttons when Full Salary Details send fails');
-  assert.strictEqual(claimed.has('930000001'), false, 'Failed update must not be claimed so employee can retry');
+  assert.strictEqual(claimed.has('930000001'), true, 'Failed update_id is atomically claimed pre-send so duplicate concurrent workers cannot double-send, while original buttons remain for a fresh manual retry click');
   assert.strictEqual(confirmCount, 0, 'Confirm must never execute automatically');
 
   // Case 2: Full Details succeeds -> sendMessage FIRST, then editMessageReplyMarkup on ORIGINAL msg 4001 (NOT detail msg 9001)
@@ -1735,6 +1735,207 @@ test('Details callback removes all three original summary buttons strictly after
   assert.strictEqual(editedMarkups[1].messageId, 4002);
   assert.strictEqual(callbackAnswers.some((a) => a.id === 'cb_det_edit_fail'), true);
 });
+
+test('Details callback idempotency (Tests A-E): atomic pre-send claim prevents duplicate Full Salary Details across retries, concurrent requests, and multi-instance races while allowing new manual clicks', async () => {
+  const hrContact: HrContactSettings = {
+    displayName: 'HR Support',
+    telegramUsername: '@pw_hr_support',
+    isEnabled: true,
+  };
+
+  const record: PayrollRecord = {
+    id: '2026-12_EMP_IDEMP',
+    payrollRecordId: '2026-12_EMP_IDEMP',
+    employeeId: 'EMP_IDEMP',
+    payrollMonth: '2026-12',
+    employeeName: 'Bora Kim',
+    position: 'Operations',
+    telegramChatId: '777111222',
+    netSalary: 820,
+    salaryFields: {
+      [PAYROLL_KEYS.BASIC_SALARY]: 820,
+      [PAYROLL_KEYS.EXPECTED_ATTENDANCE]: 26,
+      [PAYROLL_KEYS.ACTUAL_ATTENDANCE]: 26,
+    },
+    messageStatus: 'sent',
+    telegramMessageId: 5001,
+    confirmationStatus: 'pending',
+    createdDate: '2026-12-01',
+    updatedDate: '2026-12-01',
+  };
+
+  const claimed = new Set<string>();
+  const events: string[] = [];
+  const sentMessages: Array<{ chatId: string; text: string; msgId: number }> = [];
+  const editedMarkups: Array<{ chatId: string; messageId: number; replyMarkup: any }> = [];
+  let confirmCalls = 0;
+
+  const makeDeps = (overrides?: Partial<TelegramUpdateDeps>): TelegramUpdateDeps => ({
+    getHrContact: async () => hrContact,
+    isUpdateProcessed: async (id) => claimed.has(String(id)),
+    claimUpdateId: async (id) => {
+      const key = String(id);
+      events.push(`claim:${key}`);
+      // Atomic create semantics matching Firestore currentDocument.exists=false
+      if (claimed.has(key)) {
+        return false;
+      }
+      claimed.add(key);
+      return true;
+    },
+    getPayrollRecord: async (id) => (id === record.payrollRecordId ? { ...record } : null),
+    confirmSalaryAtomically: async () => {
+      confirmCalls += 1;
+      return { status: 'not_found' };
+    },
+    answerCallback: async (_t, id) => {
+      events.push(`answer:${id}`);
+      return { ok: true };
+    },
+    sendMessage: async (_t, chatId, text) => {
+      events.push('sendMessage');
+      await new Promise((r) => setTimeout(r, 15));
+      const msgId = 8000 + sentMessages.length + 1;
+      sentMessages.push({ chatId, text, msgId });
+      return { ok: true, result: { message_id: msgId } };
+    },
+    editMessageReplyMarkup: async (_t, chatId, messageId, replyMarkup) => {
+      events.push(`editReplyMarkup:${messageId}`);
+      editedMarkups.push({ chatId, messageId, replyMarkup });
+      return { ok: true, result: { message_id: messageId } };
+    },
+    ...overrides,
+  });
+
+  // Test A & E: Normal click -> atomic claim happens strictly BEFORE sendMessage, sends 1 Full Salary Details, removes all 3 buttons from msg 5001
+  const normalUpdate = {
+    update_id: 940000001,
+    callback_query: {
+      id: 'cb_test_a',
+      from: { id: 777111222 },
+      message: {
+        message_id: 5001,
+        chat: { id: 777111222 },
+        reply_markup: buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, false),
+      },
+      data: `detail:${record.payrollRecordId}`,
+    },
+  };
+  const resA = await processTelegramUpdate(normalUpdate, 'dummy-token', makeDeps());
+  assert.strictEqual(resA, true);
+  assert.strictEqual(sentMessages.length, 1, 'Test A: Normal click must send exactly 1 Full Salary Details message');
+  assert.deepStrictEqual(events, [
+    'claim:940000001',
+    'sendMessage',
+    'editReplyMarkup:5001',
+    'answer:cb_test_a',
+  ]);
+  assert.deepStrictEqual(editedMarkups[0], {
+    chatId: '777111222',
+    messageId: 5001,
+    replyMarkup: { inline_keyboard: [] },
+  });
+
+  // Test B: Duplicate update (same update_id processed a second time) -> must NOT send another message
+  const resB = await processTelegramUpdate(normalUpdate, 'dummy-token', makeDeps());
+  assert.strictEqual(resB, false);
+  assert.strictEqual(sentMessages.length, 1, 'Test B: Duplicate update_id must not send a second Details message');
+
+  // Test C1: Concurrent processing on same process (two simultaneous webhooks with same update_id) -> exactly 1 send
+  const concurrentUpdate = {
+    update_id: 940000002,
+    callback_query: {
+      id: 'cb_test_c1',
+      from: { id: 777111222 },
+      message: {
+        message_id: 5002,
+        chat: { id: 777111222 },
+        reply_markup: buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, false),
+      },
+      data: `detail:${record.payrollRecordId}`,
+    },
+  };
+  const [resC1a, resC1b] = await Promise.all([
+    processTelegramUpdate(concurrentUpdate, 'dummy-token', makeDeps()),
+    processTelegramUpdate(concurrentUpdate, 'dummy-token', makeDeps()),
+  ]);
+  assert.strictEqual([resC1a, resC1b].filter(Boolean).length, 1, 'Test C1: Exactly one concurrent request may succeed');
+  assert.strictEqual(sentMessages.length, 2, 'Test C1: Concurrent duplicate update_id must produce strictly 1 Details send');
+  assert.deepStrictEqual(editedMarkups[1], {
+    chatId: '777111222',
+    messageId: 5002,
+    replyMarkup: { inline_keyboard: [] },
+  });
+
+  // Test C2: Cross-instance concurrent race (second backend server saw isUpdateProcessed=false before first wrote,
+  // then lost Firestore's atomic currentDocument.exists=false claim) -> MUST abort BEFORE calling sendMessage!
+  const crossInstanceUpdate = {
+    update_id: 940000003,
+    callback_query: {
+      id: 'cb_test_c2_loser',
+      from: { id: 777111222 },
+      message: {
+        message_id: 5003,
+        chat: { id: 777111222 },
+        reply_markup: buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, false),
+      },
+      data: `detail:${record.payrollRecordId}`,
+    },
+  };
+  const resC2Loser = await processTelegramUpdate(
+    crossInstanceUpdate,
+    'dummy-token',
+    makeDeps({
+      isUpdateProcessed: async () => false, // Simulate stale GET before winner wrote
+      claimUpdateId: async () => false,     // Simulate Firestore HTTP 409 ALREADY_EXISTS
+    })
+  );
+  assert.strictEqual(resC2Loser, false, 'Test C2: Losing server instance must abort when atomic Firestore claim fails');
+  assert.strictEqual(sentMessages.length, 2, 'Test C2: Losing server instance must NOT send a duplicate Details message');
+
+  // Test D & E: New manual click on a brand-new Notification Summary message (msg 5004, fresh update_id) -> sends 1 new Details + removes buttons
+  const newManualUpdate = {
+    update_id: 940000004,
+    callback_query: {
+      id: 'cb_test_d',
+      from: { id: 777111222 },
+      message: {
+        message_id: 5004,
+        chat: { id: 777111222 },
+        reply_markup: buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, false),
+      },
+      data: `detail:${record.payrollRecordId}`,
+    },
+  };
+  const resD = await processTelegramUpdate(newManualUpdate, 'dummy-token', makeDeps());
+  assert.strictEqual(resD, true, 'Test D: New valid manual Details click must not be blocked by earlier clicks');
+  assert.strictEqual(sentMessages.length, 3, 'Test D: New valid manual click must send exactly 1 new Details message');
+  assert.deepStrictEqual(editedMarkups[2], {
+    chatId: '777111222',
+    messageId: 5004,
+    replyMarkup: { inline_keyboard: [] },
+  });
+
+  // Rapid double-tap with a DIFFERENT update_id on the exact same already-handled summary msg 5004 -> suppressed
+  const rapidDoubleTap = {
+    update_id: 940000005,
+    callback_query: {
+      id: 'cb_test_double_tap',
+      from: { id: 777111222 },
+      message: {
+        message_id: 5004,
+        chat: { id: 777111222 },
+        reply_markup: buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, false),
+      },
+      data: `detail:${record.payrollRecordId}`,
+    },
+  };
+  const resDoubleTap = await processTelegramUpdate(rapidDoubleTap, 'dummy-token', makeDeps());
+  assert.strictEqual(resDoubleTap, false, 'Rapid double-tap on an already-cleared summary message must not send a duplicate');
+  assert.strictEqual(sentMessages.length, 3);
+  assert.strictEqual(confirmCalls, 0, 'Details clicks must never create confirmation records');
+});
+
 
 
 
