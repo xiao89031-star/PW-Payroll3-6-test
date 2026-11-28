@@ -209,7 +209,7 @@ test('processTelegramUpdate /start: concurrent & sequential duplicate update_id 
   assert.strictEqual(sentCalls.length, 2, 'New /start with distinct update_id must send one new welcome message');
 });
 
-test('processTelegramUpdate /start: failed sendMessage does NOT mark update processed, allowing safe retry', async () => {
+test('processTelegramUpdate /start: atomic pre-send claim prevents duplicate retries on same update_id while allowing a fresh manual /start retry', async () => {
   const claimed = new Set<string>();
   let attempt = 0;
 
@@ -217,7 +217,9 @@ test('processTelegramUpdate /start: failed sendMessage does NOT mark update proc
     getHrContact: async () => null,
     isUpdateProcessed: async (id) => claimed.has(String(id)),
     claimUpdateId: async (id) => {
-      claimed.add(String(id));
+      const key = String(id);
+      if (claimed.has(key)) return false;
+      claimed.add(key);
       return true;
     },
     sendMessage: async () => {
@@ -229,7 +231,7 @@ test('processTelegramUpdate /start: failed sendMessage does NOT mark update proc
     },
   };
 
-  const retryUpdate = {
+  const firstFailedUpdate = {
     update_id: 900002001,
     message: {
       message_id: 10,
@@ -238,13 +240,31 @@ test('processTelegramUpdate /start: failed sendMessage does NOT mark update proc
     },
   };
 
-  const firstAttempt = await processTelegramUpdate(retryUpdate, 'dummy-token', deps);
+  const firstAttempt = await processTelegramUpdate(firstFailedUpdate, 'dummy-token', deps);
   assert.strictEqual(firstAttempt, false, 'Failed sendMessage must return false');
-  assert.strictEqual(claimed.has('900002001'), false, 'Failed sendMessage must NOT claim update_id');
+  assert.strictEqual(
+    claimed.has('900002001'),
+    true,
+    'Atomic pre-send claim must claim update_id before sending to prevent multi-instance duplicates'
+  );
 
-  const retryAttempt = await processTelegramUpdate(retryUpdate, 'dummy-token', deps);
-  assert.strictEqual(retryAttempt, true, 'Retry after failed sendMessage must succeed');
-  assert.strictEqual(claimed.has('900002001'), true, 'Successful retry must claim update_id');
+  // Duplicate webhook retry of the same update_id must not resend
+  const sameUpdateReplay = await processTelegramUpdate(firstFailedUpdate, 'dummy-token', deps);
+  assert.strictEqual(sameUpdateReplay, false, 'Duplicate retry of claimed update_id must be suppressed');
+  assert.strictEqual(attempt, 1);
+
+  // Fresh manual /start (new update_id) succeeds cleanly because inFlightStartChats was released in finally
+  const freshRetryUpdate = {
+    update_id: 900002002,
+    message: {
+      message_id: 11,
+      chat: { id: 777888999, type: 'private' },
+      text: '/start',
+    },
+  };
+  const retryAttempt = await processTelegramUpdate(freshRetryUpdate, 'dummy-token', deps);
+  assert.strictEqual(retryAttempt, true, 'Fresh manual /start retry must succeed cleanly');
+  assert.strictEqual(claimed.has('900002002'), true, 'Successful fresh retry must claim its update_id');
   assert.strictEqual(attempt, 2);
 });
 
@@ -1935,6 +1955,136 @@ test('Details callback idempotency (Tests A-E): atomic pre-send claim prevents d
   assert.strictEqual(sentMessages.length, 3);
   assert.strictEqual(confirmCalls, 0, 'Details clicks must never create confirmation records');
 });
+
+test('Telegram /start Idempotency: Desktop/Mobile single send, atomic pre-send claim, cross-instance race, mobile double-burst, and delete-chat restart', async () => {
+  const hrContact: HrContactSettings = {
+    isEnabled: true,
+    displayName: 'ទាក់ទង HR',
+    telegramUsername: 'him_sreyneang',
+  };
+  const claimed = new Set<string>();
+  const events: string[] = [];
+  const sentWelcomes: Array<{ chatId: string; text: string; replyMarkup: any; parseMode: any }> = [];
+
+  const makeDeps = (overrides?: Partial<TelegramUpdateDeps>): TelegramUpdateDeps => ({
+    getHrContact: async () => hrContact,
+    isUpdateProcessed: async (id) => claimed.has(String(id)),
+    claimUpdateId: async (id) => {
+      const key = String(id);
+      events.push(`claim:${key}`);
+      if (claimed.has(key)) return false;
+      claimed.add(key);
+      return true;
+    },
+    sendMessage: async (_token, chatId, text, replyMarkup, parseMode) => {
+      events.push(`send:${chatId}`);
+      await new Promise((r) => setTimeout(r, 25));
+      sentWelcomes.push({ chatId, text, replyMarkup, parseMode });
+      return { ok: true, result: { message_id: 9000 + sentWelcomes.length } };
+    },
+    ...overrides,
+  });
+
+  // 1. Single /start click (Desktop/Mobile) -> atomic claim happens strictly BEFORE sendMessage
+  const singleStart = {
+    update_id: 950000001,
+    message: {
+      message_id: 6101,
+      chat: { id: 888111222, type: 'private' },
+      text: '/start',
+    },
+  };
+  const res1 = await processTelegramUpdate(singleStart, 'dummy-token', makeDeps());
+  assert.strictEqual(res1, true);
+  assert.strictEqual(sentWelcomes.length, 1, 'Single /start must send exactly ONE welcome message');
+  assert.strictEqual(events[0], 'claim:950000001', 'Atomic update_id claim must run BEFORE sendMessage');
+  assert.strictEqual(events[1], 'send:888111222');
+  // Preserve exact Khmer welcome message & Copy ID + Contact HR buttons
+  assert.strictEqual(sentWelcomes[0].text, buildWelcomeMessageHtml('888111222'));
+  assert.strictEqual(sentWelcomes[0].parseMode, 'HTML');
+  assert.deepStrictEqual(sentWelcomes[0].replyMarkup.inline_keyboard, [
+    [{ text: '📋 Copy ID', copy_text: { text: '888111222' } }],
+    [{ text: 'ទាក់ទង HR', url: 'https://t.me/him_sreyneang' }],
+  ]);
+
+  // 2. Duplicate webhook retry with identical update_id -> 0 extra messages
+  const resDupRetry = await processTelegramUpdate(singleStart, 'dummy-token', makeDeps());
+  assert.strictEqual(resDupRetry, false);
+  assert.strictEqual(sentWelcomes.length, 1);
+
+  // 3. Cross-instance race (e.g. Render + second instance both read isUpdateProcessed=false, loser fails atomic Firestore claim)
+  const crossInstanceStart = {
+    update_id: 950000002,
+    message: {
+      message_id: 6102,
+      chat: { id: 888111222, type: 'private' },
+      text: '/start@PW_Payroll_bot',
+    },
+  };
+  const resCrossLoser = await processTelegramUpdate(
+    crossInstanceStart,
+    'dummy-token',
+    makeDeps({
+      isUpdateProcessed: async () => false, // Stale read before winning instance wrote
+      claimUpdateId: async () => false,     // Firestore HTTP 409 ALREADY_EXISTS
+    })
+  );
+  assert.strictEqual(resCrossLoser, false, 'Losing instance must abort when atomic claim fails');
+  assert.strictEqual(sentWelcomes.length, 1, 'Losing instance must NEVER send a duplicate welcome message');
+
+  // 4. Simultaneous mobile double-/start burst (two distinct update_ids arriving while first is in-flight for same chat)
+  const mobileBurst1 = {
+    update_id: 950000003,
+    message: {
+      message_id: 6103,
+      chat: { id: 888111333, type: 'private' },
+      text: '/start',
+    },
+  };
+  const mobileBurst2 = {
+    update_id: 950000004,
+    message: {
+      message_id: 6104,
+      chat: { id: 888111333, type: 'private' },
+      text: '/start',
+    },
+  };
+  const [burstRes1, burstRes2] = await Promise.all([
+    processTelegramUpdate(mobileBurst1, 'dummy-token', makeDeps()),
+    processTelegramUpdate(mobileBurst2, 'dummy-token', makeDeps()),
+  ]);
+  assert.strictEqual(burstRes1, true);
+  assert.strictEqual(burstRes2, false, 'Overlapping in-flight /start burst for same chat must be suppressed');
+  assert.strictEqual(sentWelcomes.length, 2, 'Simultaneous mobile /start burst must send exactly ONE welcome message');
+
+  // 5. Same (chatId, message_id) replayed under a different update_id -> suppressed
+  const replayedMsgIdStart = {
+    update_id: 950000005,
+    message: {
+      message_id: 6103,
+      chat: { id: 888111333, type: 'private' },
+      text: '/start',
+    },
+  };
+  const resReplayedMsg = await processTelegramUpdate(replayedMsgIdStart, 'dummy-token', makeDeps());
+  assert.strictEqual(resReplayedMsg, false, 'Replayed /start with same (chatId, message_id) must be suppressed');
+  assert.strictEqual(sentWelcomes.length, 2);
+
+  // 6. Delete chat history and restart later (sequential fresh update_id + fresh message_id) -> sends 1 fresh welcome
+  const restartAfterDelete = {
+    update_id: 950000006,
+    message: {
+      message_id: 6200,
+      chat: { id: 888111333, type: 'private' },
+      text: '/start',
+    },
+  };
+  const resRestart = await processTelegramUpdate(restartAfterDelete, 'dummy-token', makeDeps());
+  assert.strictEqual(resRestart, true, 'Restarting bot after deleting chat history must succeed cleanly');
+  assert.strictEqual(sentWelcomes.length, 3, 'Restart after delete must send exactly 1 fresh welcome message');
+  assert.strictEqual(sentWelcomes[2].chatId, '888111333');
+});
+
 
 
 

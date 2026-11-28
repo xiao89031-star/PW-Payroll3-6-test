@@ -257,7 +257,10 @@ const pendingConfirmPrompts = new Map<
 // can accidentally restore the original three buttons.
 const summaryMessagesWithRemovedButtons = new Set<string>();
 const inFlightDetailSummaryMessages = new Set<string>();
+const inFlightStartChats = new Set<string>();
+const processedStartMessageKeys = new Set<string>();
 const MAX_TRACKED_REMOVED_SUMMARY_KEYS = 5000;
+const MAX_TRACKED_START_MESSAGE_KEYS = 5000;
 
 function markSummaryKeyboardRemoved(chatId: string, messageId: number): void {
   const key = `${chatId}:${messageId}`;
@@ -266,6 +269,17 @@ function markSummaryKeyboardRemoved(chatId: string, messageId: number): void {
     const oldest = summaryMessagesWithRemovedButtons.values().next().value;
     if (oldest) {
       summaryMessagesWithRemovedButtons.delete(oldest);
+    }
+  }
+}
+
+function markStartMessageProcessed(chatId: string, messageId: number): void {
+  const key = `${chatId}:${messageId}`;
+  processedStartMessageKeys.add(key);
+  if (processedStartMessageKeys.size > MAX_TRACKED_START_MESSAGE_KEYS) {
+    const oldest = processedStartMessageKeys.values().next().value;
+    if (oldest) {
+      processedStartMessageKeys.delete(oldest);
     }
   }
 }
@@ -1011,29 +1025,66 @@ async function handleTelegramUpdateInternal(
 
     // Command /start: Send ONE Khmer welcome message with vertical Copy ID & shared Contact buttons
     if (/^\/start(?:@\w+)?(?:\s|$)/i.test(text)) {
-      const hrContact = await getHrContact();
-      const welcomeHtml = buildWelcomeMessageHtml(chatId);
-      const welcomeKeyboard = buildWelcomeInlineKeyboard(chatId, hrContact);
+      const startMsgId =
+        typeof msg.message_id === 'number' && isValidTelegramMessageId(msg.message_id)
+          ? msg.message_id
+          : undefined;
+      const startMsgKey = startMsgId ? `${chatId}:${startMsgId}` : '';
 
-      const sendRes = await sendMsg(botToken, chatId, welcomeHtml, welcomeKeyboard, 'HTML');
-      if (sendRes.ok) {
-        // CRITICAL: Claim update_id ONLY after the welcome message succeeds
-        await claimUpdateAfterSuccess(
+      // Guard against concurrent double-/start bursts for the same chat or replayed message_id
+      if (inFlightStartChats.has(chatId) || (startMsgKey && processedStartMessageKeys.has(startMsgKey))) {
+        await claimUpdateAtomicallyBeforeSend(
+          updateId,
+          { chatId, command: '/start_dup', messageId: startMsgId },
+          claimUpdate
+        );
+        console.log(
+          `[Telegram] Duplicate /start suppressed (chat=${maskTelegramChatId(chatId)}, update_id=${updateId}, msg_id=${startMsgId ?? 'none'})`
+        );
+        return false;
+      }
+
+      inFlightStartChats.add(chatId);
+      try {
+        // ATOMIC DEDUPLICATION: Claim update_id BEFORE calling sendTelegramMessage so concurrent
+        // webhook retries or multiple backend instances can NEVER send duplicate welcome messages.
+        const wonAtomicClaim = await claimUpdateAtomicallyBeforeSend(
           updateId,
           {
             chatId,
             command: '/start',
-            messageId: sendRes.result?.message_id,
+            messageId: startMsgId,
           },
           claimUpdate
         );
-        console.log(`[Telegram] Delivered /start welcome message to chat ${chatId} (update_id: ${updateId}, msg_id: ${sendRes.result?.message_id})`);
-        return true;
-      } else {
-        console.error(
-          `[Telegram] Failed to send /start welcome message to chat ${chatId}: ${sanitizeTelegramLog(sendRes.description)} (code: ${sendRes.error_code})`
-        );
-        return false;
+        if (!wonAtomicClaim) {
+          console.log(
+            `[Telegram] Duplicate /start update_id ${updateId} skipped (atomic claim rejected, chat=${maskTelegramChatId(chatId)})`
+          );
+          return false;
+        }
+
+        const hrContact = await getHrContact();
+        const welcomeHtml = buildWelcomeMessageHtml(chatId);
+        const welcomeKeyboard = buildWelcomeInlineKeyboard(chatId, hrContact);
+
+        const sendRes = await sendMsg(botToken, chatId, welcomeHtml, welcomeKeyboard, 'HTML');
+        if (sendRes.ok) {
+          if (startMsgId) {
+            markStartMessageProcessed(chatId, startMsgId);
+          }
+          console.log(
+            `[Telegram] Delivered /start welcome message (chat=${maskTelegramChatId(chatId)}, update_id=${updateId}, msg_id=${sendRes.result?.message_id})`
+          );
+          return true;
+        } else {
+          console.error(
+            `[Telegram] Failed to send /start welcome message (chat=${maskTelegramChatId(chatId)}): ${sanitizeTelegramLog(sendRes.description)} (code: ${sendRes.error_code})`
+          );
+          return false;
+        }
+      } finally {
+        inFlightStartChats.delete(chatId);
       }
     }
 
@@ -3490,7 +3541,7 @@ app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
       const uId = update.update_id;
       const fromId = update.message?.chat?.id || update.callback_query?.from?.id || 'unknown';
       const kind = update.callback_query ? 'callback_query' : update.message?.text?.startsWith('/start') ? '/start' : 'message';
-      console.log(`[Telegram Webhook] Update ${uId} from chat ${fromId} (${kind})`);
+      console.log(`[Telegram Webhook] Update ${uId} from chat ${maskTelegramChatId(fromId)} (${kind})`);
 
       const timeoutPromise = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8000));
       await Promise.race([processTelegramUpdate(update, token), timeoutPromise]);
@@ -3539,33 +3590,46 @@ app.post('/api/telegram/sync-updates', async (req: Request, res: Response) => {
       return;
     }
 
-    const pollRes = await fetch(
-      `https://api.telegram.org/bot${token}/getUpdates?offset=${lastUpdateId + 1}&limit=20&timeout=0`,
-      { signal: AbortSignal.timeout(10000) }
-    );
-    const pollData = await pollRes.json();
+    if (isPollingTickRunning) {
+      res.json({
+        processed: 0,
+        message: 'Telegram update polling is already in progress. Skipped overlapping sync to prevent duplicate processing.',
+      });
+      return;
+    }
 
-    if (pollData.ok && Array.isArray(pollData.result)) {
-      let count = 0;
-      for (const update of pollData.result) {
-        const updateKey = String(update.update_id ?? '').trim();
-        const ok = await processTelegramUpdate(update, token);
-        const alreadyDone =
-          ok ||
-          (updateKey ? inMemoryClaimedUpdateIds.has(updateKey) : false) ||
-          (await isTelegramUpdateProcessedInFirestore(update.update_id));
-        if (!alreadyDone) {
-          // Stop advancing offset on failure so retry can succeed cleanly
-          break;
+    isPollingTickRunning = true;
+    try {
+      const pollRes = await fetch(
+        `https://api.telegram.org/bot${token}/getUpdates?offset=${lastUpdateId + 1}&limit=20&timeout=0`,
+        { signal: AbortSignal.timeout(10000) }
+      );
+      const pollData = await pollRes.json();
+
+      if (pollData.ok && Array.isArray(pollData.result)) {
+        let count = 0;
+        for (const update of pollData.result) {
+          const updateKey = String(update.update_id ?? '').trim();
+          const ok = await processTelegramUpdate(update, token);
+          const alreadyDone =
+            ok ||
+            (updateKey ? inMemoryClaimedUpdateIds.has(updateKey) : false) ||
+            (await isTelegramUpdateProcessedInFirestore(update.update_id));
+          if (!alreadyDone) {
+            // Stop advancing offset on failure so retry can succeed cleanly
+            break;
+          }
+          if (update.update_id >= lastUpdateId) {
+            lastUpdateId = update.update_id;
+          }
+          if (ok) count++;
         }
-        if (update.update_id >= lastUpdateId) {
-          lastUpdateId = update.update_id;
-        }
-        if (ok) count++;
+        res.json({ processed: count });
+      } else {
+        res.json({ processed: 0, error: pollData.description });
       }
-      res.json({ processed: count });
-    } else {
-      res.json({ processed: 0, error: pollData.description });
+    } finally {
+      isPollingTickRunning = false;
     }
   } catch (err: any) {
     res.status(500).json({ error: sanitizeTelegramLog(err) || 'Failed to sync updates' });
