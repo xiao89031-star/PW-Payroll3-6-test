@@ -236,6 +236,30 @@ const pendingConfirmPrompts = new Map<
   { recordId: string; origMsgId?: number; hasDetailBtn: boolean; chatId: string }
 >();
 
+// Tracks Notification Summary messages (`${chatId}:${messageId}`) whose inline keyboard was removed
+// after successful Details delivery so no subsequent callback (e.g. a previously opened Confirm popup)
+// can accidentally restore the original three buttons.
+const summaryMessagesWithRemovedButtons = new Set<string>();
+const MAX_TRACKED_REMOVED_SUMMARY_KEYS = 5000;
+
+function markSummaryKeyboardRemoved(chatId: string, messageId: number): void {
+  const key = `${chatId}:${messageId}`;
+  summaryMessagesWithRemovedButtons.add(key);
+  if (summaryMessagesWithRemovedButtons.size > MAX_TRACKED_REMOVED_SUMMARY_KEYS) {
+    const oldest = summaryMessagesWithRemovedButtons.values().next().value;
+    if (oldest) {
+      summaryMessagesWithRemovedButtons.delete(oldest);
+    }
+  }
+}
+
+function maskTelegramChatId(chatId?: string | number | null): string {
+  const raw = String(chatId ?? '').trim();
+  if (!raw) return 'unknown';
+  if (raw.length <= 4) return '***';
+  return `***${raw.slice(-4)}`;
+}
+
 // Local file persistence for Telegram bot token cache in Node.js (never stores hardcoded HR contact defaults)
 const SETTINGS_FILE = path.join(__dirname, '.telegram_settings.json');
 
@@ -632,23 +656,87 @@ async function handleTelegramUpdateInternal(
 
       // ACTION: Detail / View Details
       if (action === 'detail' || action === 'view_details') {
-        await safeAnswerCb('Loading your salary details...');
+        const origChatIdRaw = cb.message?.chat?.id;
+        const origChatId =
+          origChatIdRaw !== undefined && origChatIdRaw !== null
+            ? String(origChatIdRaw).trim()
+            : '';
+        const origMessageId =
+          typeof cb.message?.message_id === 'number' && isValidTelegramMessageId(cb.message.message_id)
+            ? cb.message.message_id
+            : undefined;
+
         const employeeProfile = await getEmployee(record.employeeId).catch(() => null);
         const detailsMsg = formatTelegramSalaryDetails(record, undefined, { employee: employeeProfile });
         const isConfirmed = record.confirmationStatus === 'confirmed';
         const keyboard = buildSalaryDetailInlineKeyboard(record.payrollRecordId, hrContact, isConfirmed);
 
+        // Step D & E: Deliver Full Salary Details and verify Telegram returned a valid message_id
         const sendRes = await sendMsg(botToken, chatId, detailsMsg, keyboard, 'HTML');
-        if (sendRes.ok) {
-          await claimUpdateAfterSuccess(
-            updateId,
-            { chatId, command: 'detail', messageId: sendRes.result?.message_id },
-            claimUpdate
+        const detailMessageId = sendRes?.result?.message_id;
+        const detailsDelivered = Boolean(sendRes?.ok && isValidTelegramMessageId(detailMessageId));
+
+        if (!detailsDelivered) {
+          // Keep the original three buttons untouched so the employee can retry
+          console.error(
+            `[Telegram] Failed to send Full Salary Details (chat=${maskTelegramChatId(chatId)}, orig_msg_id=${origMessageId ?? 'missing'}, code=${sendRes?.error_code ?? 'unknown'}):`,
+            sanitizeTelegramLog(sendRes?.description || 'Missing valid message_id in Telegram response')
           );
-          return true;
+          await safeAnswerCb('Unable to load salary details right now. Please try again.', true);
+          return false;
         }
-        console.error(`[Telegram] Failed to send salary details to chat ${chatId}:`, sanitizeTelegramLog(sendRes.description));
-        return false;
+
+        // Step F & G: Only after Full Salary Details is delivered, remove ALL inline buttons
+        // from the ORIGINAL Notification Summary message (never from detailMessageId).
+        let buttonsRemoved = false;
+        let removeError: string | undefined;
+
+        if (!origChatId || !origMessageId) {
+          removeError = 'Missing valid original callback_query.message.chat.id or message_id';
+        } else if (origChatId !== chatId) {
+          removeError = 'Original message chat_id does not match verified employee chat_id';
+        } else if (origMessageId === detailMessageId) {
+          removeError = 'Refused to edit reply markup because orig_msg_id matched detail_msg_id';
+        } else {
+          try {
+            const editRes = await editMsgReplyMarkup(
+              botToken,
+              origChatId,
+              origMessageId,
+              { inline_keyboard: [] }
+            );
+            if (editRes && editRes.ok === true) {
+              buttonsRemoved = true;
+              markSummaryKeyboardRemoved(origChatId, origMessageId);
+            } else {
+              removeError = sanitizeTelegramLog(
+                editRes?.description || `editMessageReplyMarkup returned non-ok (code=${editRes?.error_code ?? 'unknown'})`
+              );
+            }
+          } catch (editErr) {
+            removeError = sanitizeTelegramLog(editErr) || 'Exception calling editMessageReplyMarkup';
+          }
+        }
+
+        if (buttonsRemoved) {
+          console.log(
+            `[Telegram] Details delivered (detail_msg_id=${detailMessageId}); removed original inline keyboard (orig_msg_id=${origMessageId}, chat=${maskTelegramChatId(origChatId)}, ok=true)`
+          );
+        } else {
+          console.error(
+            `[Telegram] Details delivered (detail_msg_id=${detailMessageId}) but FAILED to remove original inline keyboard (orig_msg_id=${origMessageId ?? 'missing'}, chat=${maskTelegramChatId(origChatId || chatId)}): ${removeError}`
+          );
+        }
+
+        // Step H: Answer callback query cleanly after delivery and keyboard removal check
+        await safeAnswerCb();
+
+        await claimUpdateAfterSuccess(
+          updateId,
+          { chatId, command: 'detail', messageId: detailMessageId },
+          claimUpdate
+        );
+        return true;
       }
 
       // ACTION: Confirm Prompt (First Click: Display compact Khmer popup with [បោះបង់] [យល់ព្រម], do NOT confirm yet)
@@ -778,11 +866,27 @@ async function handleTelegramUpdateInternal(
         }
 
         // Update original salary message button from យល់ព្រម -> ✅ បានយល់ព្រម
-        if (parsedOrigMsgId && parsedOrigMsgId > 0) {
+        // Guard: Never restore buttons onto a Notification Summary message whose buttons were already
+        // removed after successful Details delivery.
+        const origTargetKey = parsedOrigMsgId ? `${chatId}:${parsedOrigMsgId}` : '';
+        if (
+          parsedOrigMsgId &&
+          parsedOrigMsgId > 0 &&
+          !summaryMessagesWithRemovedButtons.has(origTargetKey)
+        ) {
           const updatedKeyboard = parsedHasDetailBtn
             ? buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, true)
             : buildSalaryDetailInlineKeyboard(record.payrollRecordId, hrContact, true);
-          await editMsgReplyMarkup(botToken, chatId, parsedOrigMsgId, updatedKeyboard).catch(() => {});
+          const editRes = await editMsgReplyMarkup(botToken, chatId, parsedOrigMsgId, updatedKeyboard).catch((err) => ({
+            ok: false,
+            description: sanitizeTelegramLog(err),
+          }));
+          if (!editRes?.ok) {
+            console.warn(
+              `[Telegram] Could not update confirmed keyboard (orig_msg_id=${parsedOrigMsgId}, chat=${maskTelegramChatId(chatId)}):`,
+              sanitizeTelegramLog(editRes?.description)
+            );
+          }
         }
 
         await claimUpdateAfterSuccess(updateId, { chatId, command: 'confirm_final_success' }, claimUpdate);
@@ -998,7 +1102,7 @@ export async function editTelegramMessageReplyMarkup(
   chatId: string,
   messageId: number,
   replyMarkup: any
-): Promise<{ ok: boolean; description?: string; error_code?: number }> {
+): Promise<{ ok: boolean; result?: any; description?: string; error_code?: number; alreadyModified?: boolean }> {
   try {
     const url = `https://api.telegram.org/bot${botToken}/editMessageReplyMarkup`;
     const res = await fetch(url, {
@@ -1011,20 +1115,32 @@ export async function editTelegramMessageReplyMarkup(
       }),
       signal: AbortSignal.timeout(8000),
     });
-    const data = await res.json().catch(() => ({ ok: res.ok }));
-    if (!data.ok && /message is not modified/i.test(String(data.description || ''))) {
-      return { ok: true };
+    const data = await res.json().catch(() => ({
+      ok: false,
+      description: `Invalid JSON response from Telegram (HTTP ${res.status})`,
+      error_code: res.status,
+    }));
+    if (!data?.ok && /message is not modified/i.test(String(data?.description || ''))) {
+      return { ok: true, alreadyModified: true };
     }
-    if (!data.ok) {
+    if (!res.ok || data?.ok !== true) {
+      const errorCode = data?.error_code || res.status;
+      const desc = sanitizeTelegramLog(data?.description || `HTTP ${res.status}`);
       console.warn(
-        `[Telegram] editMessageReplyMarkup returned non-ok (${data.error_code || res.status}):`,
-        sanitizeTelegramLog(data.description)
+        `[Telegram] editMessageReplyMarkup returned non-ok (msg_id=${messageId}, chat=${maskTelegramChatId(chatId)}, code=${errorCode}):`,
+        desc
       );
+      return {
+        ok: false,
+        error_code: errorCode,
+        description: desc,
+      };
     }
     return data;
   } catch (err: any) {
-    console.warn('[Telegram] Error editing message reply markup:', sanitizeTelegramLog(err));
-    return { ok: false, description: err?.message || 'Network error editing message reply markup' };
+    const desc = sanitizeTelegramLog(err) || 'Network error editing message reply markup';
+    console.warn(`[Telegram] Error editing message reply markup (msg_id=${messageId}, chat=${maskTelegramChatId(chatId)}):`, desc);
+    return { ok: false, description: desc };
   }
 }
 

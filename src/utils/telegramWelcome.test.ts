@@ -1160,6 +1160,7 @@ test('Scenario 10: Two employees receive isolated private notifications & detail
   };
 
   const sentMessages: Array<{ chatId: string; text: string; replyMarkup: any }> = [];
+  const editedMarkups: Array<{ chatId: string; messageId: number; replyMarkup: any }> = [];
   const callbackAnswers: Array<{ id: string; text?: string; showAlert?: boolean }> = [];
   const claimed = new Set<string>();
 
@@ -1187,6 +1188,10 @@ test('Scenario 10: Two employees receive isolated private notifications & detail
     sendMessage: async (_t, chatId, text, replyMarkup) => {
       sentMessages.push({ chatId, text, replyMarkup });
       return { ok: true, result: { message_id: sentMessages.length + 10 } };
+    },
+    editMessageReplyMarkup: async (_t, chatId, messageId, replyMarkup) => {
+      editedMarkups.push({ chatId, messageId, replyMarkup });
+      return { ok: true };
     },
   };
 
@@ -1234,6 +1239,10 @@ test('Scenario 10: Two employees receive isolated private notifications & detail
   assert.ok(sentMessages[1].text.includes('NHEM KOSAL'));
   assert.ok(!sentMessages[1].text.includes('111000111'));
   assert.ok(!sentMessages[1].text.includes('******0111'));
+  assert.deepStrictEqual(editedMarkups, [
+    { chatId: '100000001', messageId: 1, replyMarkup: { inline_keyboard: [] } },
+    { chatId: '200000002', messageId: 2, replyMarkup: { inline_keyboard: [] } },
+  ]);
 
   // Employee B tries to access Employee A's salary detail -> blocked
   await processTelegramUpdate(
@@ -1498,9 +1507,15 @@ test('MM-YYYY formatting across all Telegram messages and dual-entry Khmer confi
   assert.strictEqual(confirmSaves, 1);
   assert.ok(record.confirmedAt);
   assert.strictEqual(deletedMessages.length, 2);
-  assert.strictEqual(editedMarkups.length, 1);
-  assert.strictEqual(editedMarkups[0].msgId, 701);
-  assert.strictEqual(editedMarkups[0].replyMarkup.inline_keyboard[0][0].text, '✅ បានយល់ព្រម');
+  // Step 1 removed inline keyboard from original Notification Summary (501); Step 5 updated Full Details (701)
+  assert.strictEqual(editedMarkups.length, 2);
+  assert.deepStrictEqual(editedMarkups[0], {
+    chatId: '555666777',
+    msgId: 501,
+    replyMarkup: { inline_keyboard: [] },
+  });
+  assert.strictEqual(editedMarkups[1].msgId, 701);
+  assert.strictEqual(editedMarkups[1].replyMarkup.inline_keyboard[0][0].text, '✅ បានយល់ព្រម');
 
   // 6. Repeat confirm attempt -> Khmer alert and no duplicate confirmation save
   await processTelegramUpdate(
@@ -1520,6 +1535,207 @@ test('MM-YYYY formatting across all Telegram messages and dual-entry Khmer confi
   const repeatAns = callbackAnswers.find((c) => c.id === 'cb_repeat_confirm');
   assert.strictEqual(repeatAns?.text, 'ប្រាក់ខែនេះត្រូវបានបញ្ជាក់រួចហើយ។');
 });
+
+test('Details callback removes all three original summary buttons strictly after Full Salary Details delivery', async () => {
+  const hrContact: HrContactSettings = {
+    displayName: 'HR Support',
+    telegramUsername: '@pw_hr_support',
+    isEnabled: true,
+  };
+
+  let record: PayrollRecord = {
+    id: '2026-12_EMP_DET_BTN',
+    payrollRecordId: '2026-12_EMP_DET_BTN',
+    employeeId: 'EMP_DET_BTN',
+    payrollMonth: '2026-12',
+    employeeName: 'Vanna Sok',
+    position: 'Finance',
+    telegramChatId: '888777666',
+    netSalary: 950,
+    salaryFields: {
+      [PAYROLL_KEYS.BASIC_SALARY]: 950,
+      [PAYROLL_KEYS.EXPECTED_ATTENDANCE]: 26,
+      [PAYROLL_KEYS.ACTUAL_ATTENDANCE]: 26,
+    },
+    messageStatus: 'sent',
+    telegramMessageId: 4001,
+    confirmationStatus: 'pending',
+    createdDate: '2026-12-01',
+    updatedDate: '2026-12-01',
+  };
+
+  const callOrder: string[] = [];
+  const sentMessages: Array<{ chatId: string; text: string; replyMarkup: any; returnedMsgId: number }> = [];
+  const editedMarkups: Array<{ chatId: string; messageId: number; replyMarkup: any }> = [];
+  const callbackAnswers: Array<{ id: string; text?: string; showAlert?: boolean }> = [];
+  const claimed = new Set<string>();
+  let confirmCount = 0;
+
+  let sendShouldFail = false;
+  let editShouldFail = false;
+
+  const deps: TelegramUpdateDeps = {
+    getHrContact: async () => hrContact,
+    isUpdateProcessed: async (id) => claimed.has(String(id)),
+    claimUpdateId: async (id) => {
+      claimed.add(String(id));
+      return true;
+    },
+    getPayrollRecord: async (id) => (id === record.payrollRecordId ? { ...record } : null),
+    confirmSalaryAtomically: async ({ recordId, chatId }) => {
+      confirmCount += 1;
+      record = {
+        ...record,
+        confirmationStatus: 'confirmed',
+        confirmedAt: '2026-12-06T00:00:00.000Z',
+        confirmedByChatId: chatId,
+      };
+      return { status: 'confirmed', record };
+    },
+    answerCallback: async (_t, id, text, showAlert) => {
+      callOrder.push(`answer:${id}`);
+      callbackAnswers.push({ id, text, showAlert });
+      return { ok: true };
+    },
+    sendMessage: async (_t, chatId, text, replyMarkup) => {
+      callOrder.push('sendMessage');
+      if (sendShouldFail) {
+        return { ok: false, error_code: 500, description: 'Simulated Telegram sendMessage failure' };
+      }
+      const msgId = 9000 + sentMessages.length + 1;
+      sentMessages.push({ chatId, text, replyMarkup, returnedMsgId: msgId });
+      return { ok: true, result: { message_id: msgId } };
+    },
+    editMessageReplyMarkup: async (_t, chatId, messageId, replyMarkup) => {
+      callOrder.push(`editReplyMarkup:${messageId}`);
+      editedMarkups.push({ chatId, messageId, replyMarkup });
+      if (editShouldFail) {
+        return { ok: false, error_code: 400, description: 'Bad Request: message to edit not found' };
+      }
+      return { ok: true, result: { message_id: messageId } };
+    },
+    deleteMessage: async () => ({ ok: true }),
+  };
+
+  // Case 1: Full Details sending fails -> original three buttons MUST remain (editMessageReplyMarkup NOT called)
+  sendShouldFail = true;
+  const failRes = await processTelegramUpdate(
+    {
+      update_id: 930000001,
+      callback_query: {
+        id: 'cb_det_fail',
+        from: { id: 888777666 },
+        message: {
+          message_id: 4001,
+          chat: { id: 888777666 },
+          reply_markup: buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, false),
+        },
+        data: `detail:${record.payrollRecordId}`,
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  assert.strictEqual(failRes, false);
+  assert.strictEqual(editedMarkups.length, 0, 'Must keep original three buttons when Full Salary Details send fails');
+  assert.strictEqual(claimed.has('930000001'), false, 'Failed update must not be claimed so employee can retry');
+  assert.strictEqual(confirmCount, 0, 'Confirm must never execute automatically');
+
+  // Case 2: Full Details succeeds -> sendMessage FIRST, then editMessageReplyMarkup on ORIGINAL msg 4001 (NOT detail msg 9001)
+  sendShouldFail = false;
+  callOrder.length = 0;
+  const okRes = await processTelegramUpdate(
+    {
+      update_id: 930000002,
+      callback_query: {
+        id: 'cb_det_ok',
+        from: { id: 888777666 },
+        message: {
+          message_id: 4001,
+          chat: { id: 888777666 },
+          reply_markup: buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, false),
+        },
+        data: `detail:${record.payrollRecordId}`,
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  assert.strictEqual(okRes, true);
+  assert.strictEqual(sentMessages.length, 1);
+  assert.strictEqual(sentMessages[0].returnedMsgId, 9001);
+  assert.ok(sentMessages[0].text.includes('Prime Way – ព័ត៌មានលម្អិតប្រាក់ខែ'));
+  assert.deepStrictEqual(callOrder, ['sendMessage', 'editReplyMarkup:4001', 'answer:cb_det_ok']);
+  assert.strictEqual(editedMarkups.length, 1);
+  assert.deepStrictEqual(editedMarkups[0], {
+    chatId: '888777666',
+    messageId: 4001,
+    replyMarkup: { inline_keyboard: [] },
+  });
+  assert.notStrictEqual(editedMarkups[0].messageId, sentMessages[0].returnedMsgId);
+  assert.strictEqual(confirmCount, 0, 'Confirm must not execute automatically');
+  assert.strictEqual(record.confirmationStatus, 'pending');
+
+  // Case 3: Repeat Details callback (duplicate update_id and new update_id) must NEVER create confirmation records
+  const dupUpdateRes = await processTelegramUpdate(
+    {
+      update_id: 930000002,
+      callback_query: {
+        id: 'cb_det_dup_same_uid',
+        from: { id: 888777666 },
+        message: { message_id: 4001, chat: { id: 888777666 } },
+        data: `detail:${record.payrollRecordId}`,
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  assert.strictEqual(dupUpdateRes, false, 'Duplicate update_id must be deduplicated');
+  assert.strictEqual(confirmCount, 0);
+
+  // Case 4: Stale Confirm popup referencing original summary msg 4001 must NOT restore buttons onto msg 4001
+  const staleConfirmRes = await processTelegramUpdate(
+    {
+      update_id: 930000003,
+      callback_query: {
+        id: 'cb_stale_confirm_from_summary',
+        from: { id: 888777666 },
+        message: { message_id: 9050, chat: { id: 888777666 } },
+        data: `cf:1:4001:${record.payrollRecordId}`,
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  assert.strictEqual(staleConfirmRes, true);
+  assert.strictEqual(confirmCount, 1);
+  assert.strictEqual(
+    editedMarkups.length,
+    1,
+    'Final confirm from stale popup must NOT restore three buttons onto already-cleared Notification Summary msg 4001'
+  );
+
+  // Case 5: Details succeeds but editMessageReplyMarkup returns error -> handled explicitly without crashing or falsely throwing
+  editShouldFail = true;
+  const editFailRes = await processTelegramUpdate(
+    {
+      update_id: 930000004,
+      callback_query: {
+        id: 'cb_det_edit_fail',
+        from: { id: 888777666 },
+        message: { message_id: 4002, chat: { id: 888777666 } },
+        data: `detail:${record.payrollRecordId}`,
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  assert.strictEqual(editFailRes, true);
+  assert.strictEqual(editedMarkups.length, 2);
+  assert.strictEqual(editedMarkups[1].messageId, 4002);
+  assert.strictEqual(callbackAnswers.some((a) => a.id === 'cb_det_edit_fail'), true);
+});
+
 
 
 
