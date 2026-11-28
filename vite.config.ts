@@ -20,9 +20,9 @@ function githubPagesSpaPlugin(): Plugin {
   };
 }
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
   return {
-    base: GITHUB_PAGES_BASE,
+    base: command === 'build' ? GITHUB_PAGES_BASE : '/',
     plugins: [react(), tailwindcss(), githubPagesSpaPlugin()],
     resolve: {
       alias: {

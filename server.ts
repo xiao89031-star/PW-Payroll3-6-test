@@ -137,7 +137,23 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+
+function resolveServerPort(): number {
+  const portFlagIdx = process.argv.indexOf('--port');
+  if (portFlagIdx >= 0 && process.argv[portFlagIdx + 1]) {
+    const cliPort = Number(process.argv[portFlagIdx + 1]);
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535) {
+      return cliPort;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) {
+    return envPort;
+  }
+  return 3000;
+}
+
+const PORT = resolveServerPort();
 
 const APP_BASE_PATH = '/PW-Payroll3-6-test';
 
@@ -4687,20 +4703,12 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.use((req, res, next) => {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        next();
-        return;
-      }
-      const qIdx = req.url.indexOf('?');
-      const qs = qIdx >= 0 ? req.url.slice(qIdx) : '';
-      if (req.path === '/' || req.path === APP_BASE_PATH) {
-        res.redirect(302, `${APP_BASE_PATH}/${qs}`);
-        return;
-      }
-      if (req.path === '/login' || req.path === '/pwpayroll') {
-        res.redirect(302, `${APP_BASE_PATH}${req.path}${qs}`);
-        return;
+    // Support both `/` (AI Studio dev preview) and `/PW-Payroll3-6-test/...` with HTTP 200 (no 302 redirect on `/`)
+    app.use((req, _res, next) => {
+      if (req.url === APP_BASE_PATH || req.url.startsWith(`${APP_BASE_PATH}?`)) {
+        req.url = req.url.slice(APP_BASE_PATH.length) || '/';
+      } else if (req.url.startsWith(`${APP_BASE_PATH}/`)) {
+        req.url = req.url.slice(APP_BASE_PATH.length);
       }
       next();
     });
